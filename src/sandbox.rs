@@ -25,6 +25,11 @@ pub struct Field {
     pub max: Option<f64>,
     /// значение по умолчанию (для вариантов — номер варианта)
     pub default: Option<String>,
+    /// раздел и подраздел для навигации в GUI (см. `sandbox_groups`); в файл не пишутся
+    pub section: String,
+    pub sub: String,
+    /// группа внутри подраздела (у крупных модов — по префиксу ключа); пусто — без разбивки
+    pub group: String,
 }
 
 /// Комментарии перед ключом → (описание, варианты, min, max, default)
@@ -140,9 +145,24 @@ pub fn parse(text: &str) -> Vec<Field> {
                 Kind::Text
             };
             let (desc, options, min, max, default) = hints(&comments);
-            out.push(Field { category: stack.last().cloned().unwrap_or_else(|| ROOT.to_string()), key, value, kind, quoted, desc, options, min, max, default });
+            out.push(Field {
+                category: stack.last().cloned().unwrap_or_else(|| ROOT.to_string()),
+                key,
+                value,
+                kind,
+                quoted,
+                desc,
+                options,
+                min,
+                max,
+                default,
+                section: String::new(),
+                sub: String::new(),
+                group: String::new(),
+            });
         }
     }
+    crate::sandbox_groups::assign(&mut out);
     out
 }
 

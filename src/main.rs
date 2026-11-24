@@ -21,6 +21,7 @@ mod players;
 mod rcon;
 mod runtime;
 mod sandbox;
+mod sandbox_groups;
 mod server;
 mod sort;
 mod steam;
@@ -211,6 +212,10 @@ pub struct App {
     pub sb_fields: Vec<sandbox::Field>,
     pub sb_edits: HashMap<(String, String), String>,
     pub sb_filter: String,
+    /// выбранный раздел песочницы; пусто — «Все разделы»
+    pub sb_section: String,
+    /// выбранный мод внутри раздела «Моды»; пусто — все моды
+    pub sb_mod: String,
     pub sb_only_changed: bool,
     pub sb_for: std::path::PathBuf,
     pub sb_status: String,
@@ -390,6 +395,8 @@ impl App {
             sb_fields: vec![],
             sb_edits: HashMap::new(),
             sb_filter: String::new(),
+            sb_section: String::new(),
+            sb_mod: String::new(),
             sb_only_changed: false,
             sb_for: Default::default(),
             sb_status: String::new(),
