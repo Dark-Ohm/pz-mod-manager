@@ -22,6 +22,7 @@ mod rcon;
 mod runtime;
 mod sandbox;
 mod sandbox_groups;
+mod sandbox_mods;
 mod server;
 mod sort;
 mod steam;
@@ -216,6 +217,12 @@ pub struct App {
     pub sb_section: String,
     /// выбранный мод внутри раздела «Моды»; пусто — все моды
     pub sb_mod: String,
+    /// чьи таблицы в SandboxVars (по sandbox-options.txt модов) и при каком числе модов на диске это считали
+    pub sb_owners: HashMap<String, Vec<sandbox_mods::Owner>>,
+    pub sb_owners_n: usize,
+    /// поиск по списку модов слева
+    pub sb_mod_filter: String,
+    pub sb_hide_disabled: bool,
     pub sb_only_changed: bool,
     pub sb_for: std::path::PathBuf,
     pub sb_status: String,
@@ -397,6 +404,10 @@ impl App {
             sb_filter: String::new(),
             sb_section: String::new(),
             sb_mod: String::new(),
+            sb_owners: HashMap::new(),
+            sb_owners_n: 0,
+            sb_mod_filter: String::new(),
+            sb_hide_disabled: false,
             sb_only_changed: false,
             sb_for: Default::default(),
             sb_status: String::new(),
