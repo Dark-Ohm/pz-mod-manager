@@ -14,6 +14,8 @@ pub struct Remote {
     pub size: u64,
     /// false — элемент удалён, скрыт или недоступен
     pub ok: bool,
+    /// теги Мастерской: по ним мод попадает в раздел списка («Maps», «Vehicles», …)
+    pub tags: Vec<String>,
 }
 
 pub fn parse_details(json: &str) -> Result<Vec<Remote>> {
@@ -29,8 +31,44 @@ pub fn parse_details(json: &str) -> Result<Vec<Remote>> {
             time_created: num(&d["time_created"]),
             size: num(&d["file_size"]),
             ok: d["result"].as_u64() == Some(1),
+            tags: d["tags"]
+                .as_array()
+                .map(|list| list.iter().filter_map(|tag| tag["tag"].as_str()).map(str::to_string).collect())
+                .unwrap_or_default(),
         })
         .collect())
+}
+
+/// Разделы Мастерской, по которым раскладывают моды; первый подходящий тег и становится категорией.
+const CATEGORY_TAGS: &[&str] = &[
+    "Maps", "Map", "Vehicles", "Vehicle", "Weapons", "Weapon", "Items", "Item", "Clothing", "Clothes", "Buildings", "Building", "Traits", "Trait", "NPCs", "NPC",
+    "Gameplay", "Scenarios", "Animations", "Sounds", "Sound", "Music", "Textures", "Tilesheets", "Icons", "Models", "Translations", "Tools", "Tool", "Balance", "Misc",
+];
+
+/// Категория мода по тегам Steam: известный раздел Мастерской, иначе первый тег.
+pub fn category_tag(tags: &[String]) -> Option<String> {
+    CATEGORY_TAGS
+        .iter()
+        .find_map(|known| tags.iter().find(|tag| tag.eq_ignore_ascii_case(known)))
+        .or_else(|| tags.first())
+        .cloned()
+}
+
+// ---------- кэш тегов ----------
+
+fn tags_path() -> std::path::PathBuf {
+    crate::config::config_root().join("workshop-tags.json")
+}
+
+/// Сохранённые теги: workshop id → теги. Читаются при старте, чтобы список не ждал сети.
+pub fn load_tags() -> std::collections::HashMap<String, Vec<String>> {
+    std::fs::read_to_string(tags_path()).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+}
+
+pub fn store_tags(tags: &std::collections::HashMap<String, Vec<String>>) {
+    if let Ok(text) = serde_json::to_string(tags) {
+        let _ = crate::atomic::write(&tags_path(), text.as_bytes());
+    }
 }
 
 /// Пачками по 100 id

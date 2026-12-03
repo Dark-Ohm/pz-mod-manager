@@ -24,22 +24,26 @@ fn cfg_in(d: &PathBuf) -> ServerCfg {
 fn smart_sort_puts_dependencies_first_and_keeps_rest() {
     let inst: HashMap<String, Mod> = [m("a", &["c"]), m("b", &[]), m("c", &["d"]), m("d", &[]), m("e", &["ghost"])].into_iter().map(|x| (x.id.clone(), x)).collect();
     let order: Vec<String> = ["a", "b", "c", "d", "e"].iter().map(|s| s.to_string()).collect();
-    let (out, w) = sort::smart_sort(&order, &inst);
+    let (out, w, moved) = sort::smart_sort(&order, &inst);
     assert!(w.is_empty());
     let pos = |x: &str| out.iter().position(|s| s == x).unwrap();
     assert!(pos("d") < pos("c") && pos("c") < pos("a"));
     assert_eq!(out.len(), 5);
     // независимый порядок не ломается
     assert!(pos("b") < pos("e"));
+    // переставляются только те моды, что стояли не так
+    assert_eq!(moved, 2);
+    assert_eq!(out, ["d", "c", "a", "b", "e"]);
 }
 
 #[test]
 fn smart_sort_reports_cycle() {
     let inst: HashMap<String, Mod> = [m("a", &["b"]), m("b", &["a"]), m("c", &[])].into_iter().map(|x| (x.id.clone(), x)).collect();
     let order: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
-    let (out, w) = sort::smart_sort(&order, &inst);
-    assert_eq!(out[0], "c");
+    let (out, w, moved) = sort::smart_sort(&order, &inst);
+    assert_eq!(out, order, "моды из цикла остаются как стоят");
     assert_eq!(w.len(), 1);
+    assert_eq!(moved, 0);
     assert_eq!(out.len(), 3);
 }
 
@@ -174,6 +178,33 @@ fn server_agent_is_passed_to_jvm_before_game_arguments() {
 }
 
 #[test]
+fn steam_server_loads_enabled_workshop_agent_from_dedicated_install() {
+    let d = tmp("Workshop agent with spaces");
+    let mut c = cfg_in(&d);
+    c.game_dir = d.join("Dedicated Server");
+    c.workshop_dir = d.join("configured workshop");
+    c.nosteam = false;
+    let relative = "3619862853/mods/ZombieBuddy/libs/ZombieBuddy.jar";
+    let bundled = c.game_dir.join("steamapps/workshop/content/108600").join(relative);
+    let configured = c.workshop_dir.join(relative);
+    for jar in [&bundled, &configured] {
+        std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
+        std::fs::write(jar, "").unwrap();
+    }
+    std::fs::create_dir_all(c.ini().parent().unwrap()).unwrap();
+    std::fs::write(c.game_dir.join("start-server.sh"), "").unwrap();
+    let args = || server::plan_for(&c, false).unwrap().args;
+    std::fs::write(c.ini(), "Mods=\\ZombieBuddyLeafBridge\nWorkshopItems=3619862853\n").unwrap();
+    assert_eq!(args(), server::game_args(&c));
+    std::fs::write(c.ini(), "Mods=\\ZombieBuddy;\r\nWorkshopItems=123;3619862853;\r\n").unwrap();
+    assert_eq!(args()[..2], [format!("-javaagent:{}", bundled.display()), "--".into()]);
+    std::fs::remove_file(bundled).unwrap();
+    assert_eq!(args()[0], format!("-javaagent:{}", configured.display()));
+    std::fs::remove_file(configured).unwrap();
+    assert_eq!(args(), server::game_args(&c));
+}
+
+#[test]
 fn rcon_config_from_ini_and_args() {
     let d = tmp("rcon");
     let f = d.join("pack.ini");
@@ -295,12 +326,21 @@ fn changelog_parse_keeps_timestamps_and_cleans_html() {
 #[test]
 fn details_parse_handles_string_numbers_and_missing_items() {
     let j = r#"{"response":{"result":1,"resultcount":2,"publishedfiledetails":[
-      {"publishedfileid":"1","result":1,"title":"A","time_updated":1700000000,"time_created":1600000000,"file_size":"12345"},
+      {"publishedfileid":"1","result":1,"title":"A","time_updated":1700000000,"time_created":1600000000,"file_size":"12345","tags":[{"tag":"Maps"},{"tag":"Misc"}]},
       {"publishedfileid":"2","result":9}]}}"#;
     let r = workshop_api::parse_details(j).unwrap();
-    assert_eq!(r[0], workshop_api::Remote { id: "1".into(), title: "A".into(), time_updated: 1700000000, time_created: 1600000000, size: 12345, ok: true });
+    assert_eq!(r[0], workshop_api::Remote { id: "1".into(), title: "A".into(), time_updated: 1700000000, time_created: 1600000000, size: 12345, ok: true, tags: vec!["Maps".into(), "Misc".into()] });
     assert!(!r[1].ok);
     assert!(workshop_api::parse_details("not json").is_err());
+}
+
+#[test]
+fn category_tag_prefers_workshop_sections() {
+    let tags = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(workshop_api::category_tag(&tags(&["Private", "Vehicles"])).as_deref(), Some("Vehicles"));
+    assert_eq!(workshop_api::category_tag(&tags(&["Gameplay", "Maps"])).as_deref(), Some("Maps"));
+    assert_eq!(workshop_api::category_tag(&tags(&["Something"])).as_deref(), Some("Something"));
+    assert_eq!(workshop_api::category_tag(&tags(&[])), None);
 }
 
 #[test]
@@ -742,4 +782,32 @@ fn steamcmd_log_lines_lose_terminal_color_codes() {
     assert_eq!(crate::steam::strip_ansi("\u{1b}[0mWaiting for user info...\u{1b}[0mOK"), "Waiting for user info...OK");
     assert_eq!(crate::steam::strip_ansi("\u{1b}[1;33mWarn\u{1b}[0m "), "Warn");
     assert_eq!(crate::steam::strip_ansi("plain"), "plain");
+}
+
+#[test]
+fn pending_ports_only_when_edited_and_valid() {
+    let saved = ("16261", "16262");
+    assert_eq!(ini::pending_ports(("16261", "16262"), saved), None);
+    assert_eq!(ini::pending_ports((" 16261 ", "16262"), saved), None);
+    assert_eq!(
+        ini::pending_ports(("27016", "27017"), saved),
+        Some(vec![("DefaultPort".to_string(), "27016".to_string()), ("UDPPort".to_string(), "27017".to_string())])
+    );
+    // неверные значения не пишем
+    assert_eq!(ini::pending_ports(("27016", "27016"), saved), None);
+    assert_eq!(ini::pending_ports(("80", "27017"), saved), None);
+    assert_eq!(ini::pending_ports(("27016", "x"), saved), None);
+    assert!(ini::ports_valid("27016", "16262"));
+}
+
+#[test]
+fn pending_ports_land_in_ini() {
+    let d = tmp("pending-ports");
+    let f = d.join("s.ini");
+    std::fs::write(&f, "DefaultPort=16261\r\nUDPPort=16262\r\nRCONPort=27015\r\n").unwrap();
+    let kv = ini::pending_ports(("27016", "27017"), ("16261", "16262")).unwrap();
+    ini::set_existing(&f, &kv).unwrap();
+    assert_eq!(ini::read_key(&f, "DefaultPort").as_deref(), Some("27016"));
+    assert_eq!(ini::read_key(&f, "UDPPort").as_deref(), Some("27017"));
+    assert_eq!(ini::read_key(&f, "RCONPort").as_deref(), Some("27015"));
 }

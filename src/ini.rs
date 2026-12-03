@@ -13,6 +13,22 @@ pub fn read_key(path: &Path, key: &str) -> Option<String> {
     get(&std::fs::read_to_string(path).ok()?, key)
 }
 
+/// Пара портов сервера годится: числа от 1024 до 65535, разные.
+pub fn ports_valid(port: &str, udp: &str) -> bool {
+    let ok = |v: &str| v.trim().parse::<u16>().is_ok_and(|n| n >= 1024);
+    ok(port) && ok(udp) && port.trim() != udp.trim()
+}
+
+/// Порты из полей «Сеть», которые ещё не записаны в ini (`saved` — то, что сейчас в ini).
+/// None — ничего не менялось или значения неверные.
+pub fn pending_ports(edited: (&str, &str), saved: (&str, &str)) -> Option<Vec<(String, String)>> {
+    let (p, u) = (edited.0.trim(), edited.1.trim());
+    if (p, u) == (saved.0.trim(), saved.1.trim()) || !ports_valid(p, u) {
+        return None;
+    }
+    Some(vec![("DefaultPort".into(), p.into()), ("UDPPort".into(), u.into())])
+}
+
 /// Заменяет значения только у УЖЕ существующих ключей (неизвестные пропускает).
 /// Возвращает (применённые ключи, путь бэкапа).
 pub fn set_existing(path: &Path, kv: &[(String, String)]) -> Result<(Vec<String>, Option<std::path::PathBuf>)> {

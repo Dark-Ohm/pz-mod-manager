@@ -430,7 +430,7 @@ fn mods_check(c: &mut Ctx, a: &Args) -> Result<Value> {
     let mut v = issues_json(&prof.enabled, &sc.installed, &sc.dups);
     v["env"] = json!(srv.key());
     v["profile"] = json!(prof.name);
-    let (sorted, warns) = crate::sort::smart_sort(&prof.enabled, &sc.installed);
+    let (sorted, warns, _) = crate::sort::smart_sort(&prof.enabled, &sc.installed);
     v["order_ok"] = json!(sorted == prof.enabled);
     if !warns.is_empty() {
         v["sort_warnings"] = json!(warns);
@@ -586,10 +586,10 @@ fn profile_sort(c: &mut Ctx, a: &Args) -> Result<Value> {
     let i = c.profile_index(a)?;
     let sc = mods::scan_env(&c.store.settings, &srv);
     let cur = c.store.profiles[i].enabled.clone();
-    let (sorted, warns) = crate::sort::smart_sort(&cur, &sc.installed);
+    let (sorted, warns, moved) = crate::sort::smart_sort(&cur, &sc.installed);
     let changed = sorted != cur;
     c.store.profiles[i].enabled = sorted;
-    Ok(json!({"changed": changed, "warnings": warns, "enabled": c.store.profiles[i].enabled}))
+    Ok(json!({"changed": changed, "moved": moved, "warnings": warns, "enabled": c.store.profiles[i].enabled}))
 }
 
 fn ini_show(c: &mut Ctx, a: &Args) -> Result<Value> {
@@ -781,6 +781,10 @@ fn srv_start(c: &mut Ctx, a: &Args) -> Result<Value> {
         let st = runtime::wait_ready(&c.store.settings, &srv, Duration::from_secs(a.int("timeout").unwrap_or(600).max(1) as u64));
         v["ready"] = json!(st.ready);
         v["running"] = json!(st.running);
+        if let Some(q) = &st.waiting_input {
+            v["waiting_input"] = json!(q);
+            v["hint"] = json!("startup is waiting for a console answer: ask the person, then server.cmd y (or n), then server.wait");
+        }
         if !st.running {
             v["log_tail"] = json!(runtime::tail_lines(&st.log, 40));
             bail!("the server exited during startup: {}", v);
@@ -797,6 +801,10 @@ fn srv_wait(c: &mut Ctx, a: &Args) -> Result<Value> {
     let mut v = status_json(&st);
     if !st.running {
         v["log_tail"] = json!(runtime::tail_lines(&st.log, 40));
+    }
+    if let Some(q) = &st.waiting_input {
+        v["waiting_input"] = json!(q);
+        v["hint"] = json!("startup is waiting for a console answer: ask the person, then server.cmd y (or n), then server.wait");
     }
     Ok(v)
 }

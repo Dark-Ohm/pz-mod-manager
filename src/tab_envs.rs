@@ -53,9 +53,14 @@ impl App {
         let mut changed = false;
         let mut make_active: Option<usize> = None;
         let mut delete = false;
+        let mut attach_steam = false;
 
         ui.horizontal(|ui| {
             ui.heading(t("Окружения"));
+            attach_steam = ui
+                .button("Steam Dedicated Server")
+                .on_hover_text(t("Подключить стандартную папку данных Steam-сервера"))
+                .clicked();
             if ui.button(t("＋ Новое окружение")).clicked() {
                 self.env_new = NewEnv::default();
                 self.env_new_open = true;
@@ -65,6 +70,23 @@ impl App {
                 self.env_new_open = true;
             }
         });
+        if attach_steam {
+            match self.store.settings.attach_steam_default() {
+                Ok(index) => {
+                    self.env_sel = index;
+                    if index == self.store.settings.active_server {
+                        self.save();
+                        self.rt_polled = None;
+                    } else {
+                        self.switch_env(index);
+                    }
+                    self.srv_admin_pw.clear();
+                    self.tab = crate::Tab::Server;
+                }
+                Err(error) => self.status = error,
+            }
+            return;
+        }
         ui.weak(t("Окружение — сервер и клиент со своими папками данных, модами и миром. Кнопки запуска появляются на вкладке «Управление» сами."));
         ui.add_space(4.0);
 

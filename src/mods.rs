@@ -83,22 +83,54 @@ fn parse_mod_info(path: &Path, source: Source) -> Option<Mod> {
     })
 }
 
-pub fn scan(root: &Path, source: Source) -> Vec<Mod> {
-    let mut seen = HashSet::new();
-    let mut out = vec![];
-    if !root.exists() {
-        return out;
+// This manager build targets the installed PZ 42.22 release. PZ selects
+// version folders by major and minor, with common as the metadata fallback.
+const SUPPORTED_MOD_VERSION: (u32, u32) = (42, 22);
+
+fn metadata_rank(path: &Path) -> Option<(u32, u32, u32)> {
+    let folder = path.parent()?.file_name()?.to_str()?;
+    if folder == "common" {
+        return Some((1, 0, 0));
     }
-    for e in WalkDir::new(root).max_depth(6).into_iter().filter_map(|e| e.ok()) {
-        if e.file_name() == "mod.info" {
-            if let Some(m) = parse_mod_info(e.path(), source) {
-                if seen.insert((m.id.clone(), m.workshop_id.clone())) {
-                    out.push(m);
-                }
-            }
+    let mut parts = folder.split('.');
+    let Some(major) = parts.next().and_then(|part| part.parse::<u32>().ok()) else {
+        return Some((0, 0, 0));
+    };
+    let minor = parts.next().map_or(Some(0), |part| part.parse::<u32>().ok())?;
+    ((42, 0)..=SUPPORTED_MOD_VERSION).contains(&(major, minor)).then_some((2, major, minor))
+}
+
+pub fn scan(root: &Path, source: Source) -> Vec<Mod> {
+    let mut seen = HashMap::new();
+    let mut out = Vec::new();
+    for entry in WalkDir::new(root).max_depth(6).into_iter().filter_map(Result::ok) {
+        if entry.file_name() != "mod.info" {
+            continue;
+        }
+        let Some(rank) = metadata_rank(entry.path()) else { continue };
+        let Some(mod_info) = parse_mod_info(entry.path(), source) else { continue };
+        let key = (mod_info.id.clone(), mod_info.workshop_id.clone());
+        let index = out.len();
+        let (best_rank, slot) = seen.entry(key).or_insert((rank, index));
+        if *slot == index {
+            out.push(mod_info);
+        } else if rank > *best_rank {
+            *best_rank = rank;
+            out[*slot] = mod_info;
         }
     }
     out
+}
+
+#[cfg(test)]
+#[test]
+fn build_42_prefers_newest_compatible_metadata() {
+    let rank = |dir: &str| metadata_rank(&Path::new(dir).join("mod.info"));
+    assert!(rank("42.13") > rank("42.12"));
+    assert!(rank("42.0") > rank("common"));
+    assert!(rank("common") > rank("Tomb Body"));
+    assert_eq!(rank("42.23"), None);
+    assert_eq!(rank("41"), None);
 }
 
 /// Все моды, видимые окружению: локальные сервера и клиента, воркшоп клиента и сервера
@@ -123,11 +155,44 @@ pub fn find_dups(all: &[Mod]) -> HashMap<String, Vec<String>> {
     keys.into_iter().filter(|(_, w)| w.len() > 1).map(|(id, w)| (id.to_string(), w.into_iter().map(String::from).collect())).collect()
 }
 
+/// Steam updates the app manifest during downloads and changes the content directory
+/// when items appear or are removed. Observe both without walking the whole library.
+pub fn workshop_stamp(content: &Path) -> [Option<std::time::SystemTime>; 2] {
+    let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let manifest = content.parent().and_then(Path::parent)
+        .and_then(|root| modified(&root.join("appworkshop_108600.acf")));
+    [modified(content), manifest]
+}
+
+pub fn missing_workshop_items(list: &str, available: &HashSet<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    list.split(';')
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !available.contains(*id) && seen.insert(*id))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn workshop_missing_items_keep_ini_order_and_are_deduplicated() {
+    let available = HashSet::from(["12".to_owned()]);
+    assert_eq!(missing_workshop_items("13;12; 14 ;13;", &available), ["13", "14"]);
+}
+
 pub fn scan_env(s: &crate::config::Settings, srv: &crate::config::ServerCfg) -> EnvScan {
-    let mut all = scan(&srv.mods_dir(), Source::ServerLocal);
-    all.extend(scan(&srv.client_mods_dir(s), Source::ClientLocal));
+    let user_dir = crate::platform::zomboid_user_dir();
+    let steam_default = !srv.nosteam && (srv.cache_dir == user_dir
+        || srv.cache_dir.canonicalize().ok().zip(user_dir.canonicalize().ok()).is_some_and(|(a, b)| a == b));
+    let mut all = Vec::new();
+    if !steam_default {
+        all.extend(scan(&srv.mods_dir(), Source::ServerLocal));
+        all.extend(scan(&srv.client_mods_dir(s), Source::ClientLocal));
+    }
     all.extend(scan(&s.client_workshop_dir, Source::ClientWorkshop));
-    all.extend(scan(&srv.workshop_dir, Source::ServerWorkshop));
+    if !steam_default {
+        all.extend(scan(&srv.workshop_dir, Source::ServerWorkshop));
+    }
     let mut installed = HashMap::new();
     for m in &all {
         installed.entry(m.id.clone()).or_insert_with(|| m.clone());

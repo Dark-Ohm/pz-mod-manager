@@ -150,6 +150,16 @@ impl App {
             }
         }
 
+        if !self.missing_client_workshop.is_empty() {
+            out.push(Problem {
+                sev: Severity::Warn,
+                area: Area::Sync,
+                subject: self.store.settings.server().label.clone(),
+                msg: list_text(t("Предметы сервера отсутствуют в Steam Workshop клиента"), &self.missing_client_workshop),
+                go: Some(Go::Tab(Tab::Download)),
+            });
+        }
+
         if let Some(rep) = &self.sync_rep {
             if rep.ini_exists && !rep.in_sync() {
                 let mut add = |msg: String| out.push(Problem { sev: Severity::Warn, area: Area::Sync, subject: String::new(), msg, go: Some(Go::Sync) });
@@ -307,7 +317,7 @@ impl App {
         });
         if recheck {
             self.rescan();
-            self.sync_rep = Some(sync::check(&self.store.settings, self.store.settings.server()));
+            self.refresh_local_sync();
             self.steam_conflict = runtime::steam_launch_conflict();
             self.refresh_ini();
         }

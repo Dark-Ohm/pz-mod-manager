@@ -119,6 +119,7 @@ pz-mod-manager client status lab
 - Ask the person before choosing folders, passwords or ports that will stay.
 - Run `backup create --env <env>` before anything risky: a backup restore, mass mod changes, or sandbox changes on a world that matters. `backup restore` itself takes a safety backup of the current state first.
 - If there is a player-facing environment (usually `stable`), experiment in another one (`lab`). Change the player-facing one only when the person asks.
+- If `server status` / `server wait` shows `waiting_input`, startup is stuck on a console question (ZombieBuddy asks `Allow this Java mod to load? [y/n]` for each Java mod). Ask the person, answer with `server cmd y` or `server cmd n`, then `server wait` again.
 - `server stop` is graceful and saves the world. `server stop --force` and `server kill` can lose progress, so use them only when `quit` does not work.
 - `sandbox set` and `backup restore` refuse while the server is running. Stop it first.
 - `server cmd` replies through RCON when the ini has `RCONPassword`. Otherwise it writes to the console FIFO and returns the new log lines; that only works for a server the manager started (`console: true` in `server status`).

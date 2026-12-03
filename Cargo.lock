@@ -3065,6 +3065,7 @@ dependencies = [
  "flate2",
  "fs4",
  "image",
+ "libloading",
  "open",
  "rfd",
  "serde",

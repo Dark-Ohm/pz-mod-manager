@@ -56,6 +56,41 @@ pub struct Status {
     /// server only: the console FIFO exists and the server can take commands through it
     #[serde(skip_serializing_if = "Option::is_none")]
     pub console: Option<bool>,
+    /// server only: startup is stuck on a console question (e.g. ZombieBuddy's
+    /// "Allow this Java mod to load? [y/n]"); answer it with `server cmd y` / `server cmd n`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_input: Option<String>,
+}
+
+/// Strips the game's `LOG  : General      f:0 st:1,234> ` prefix from a log line
+fn strip_log_prefix(line: &str) -> &str {
+    match line.find("> ") {
+        Some(i) if line.starts_with("LOG") || line.starts_with("WARN") || line.starts_with("ERROR") => &line[i + 2..],
+        _ => line,
+    }
+}
+
+/// A console question the server is waiting on: the log ends with `[y/n]:` and nothing after it.
+/// Returns the question, with the `Mod id:` of the block it belongs to when there is one.
+pub fn pending_prompt(tail: &str) -> Option<String> {
+    let end = tail.trim_end();
+    if !end.ends_with("[y/n]:") {
+        return None;
+    }
+    let last = end.lines().last()?;
+    // the prompt has no newline, so a later prompt can share the line with an earlier one
+    let q = last.rsplit("> ").next().unwrap_or(last).trim();
+    let q = strip_log_prefix(q).trim();
+    let mod_id = end
+        .lines()
+        .rev()
+        .take(40)
+        .map(|l| strip_log_prefix(l).trim())
+        .find_map(|l| l.strip_prefix("Mod id:").map(|v| v.trim().to_string()));
+    Some(match mod_id {
+        Some(m) if !m.is_empty() => format!("{q} (mod {m})"),
+        _ => q.to_string(),
+    })
 }
 
 /// FNV-1a: stable across Rust versions (DefaultHasher is not)
@@ -209,14 +244,16 @@ pub fn status(s: &Settings, srv: &ServerCfg, role: Role) -> Status {
     };
     let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     let log = if managed || (own.exists() && mtime(&own) >= mtime(&game_log)) { own } else { game_log };
-    let (ready, console) = match role {
-        Role::Server => (
-            Some(running && tail_text(&log, 4 << 20).contains(READY_MARKER)),
-            Some(running && managed && cfg!(unix) && fifo(&cache).exists()),
-        ),
-        Role::Client => (None, None),
+    let (ready, console, waiting_input) = match role {
+        Role::Server => {
+            let tail = if running { tail_text(&log, 4 << 20) } else { String::new() };
+            let ready = running && tail.contains(READY_MARKER);
+            let waiting = if running && !ready { pending_prompt(&tail) } else { None };
+            (Some(ready), Some(running && managed && cfg!(unix) && fifo(&cache).exists()), waiting)
+        }
+        Role::Client => (None, None, None),
     };
-    Status { role, running, pids, managed, cache_dir: cache, ready, log, console }
+    Status { role, running, pids, managed, cache_dir: cache, ready, log, console, waiting_input }
 }
 
 // ---------- logs ----------
@@ -592,12 +629,12 @@ fn cleanup(cache: &Path, role: Role) {
     }
 }
 
-/// Wait until the server prints the ready marker (or exits)
+/// Wait until the server prints the ready marker (or exits, or stops on a console question)
 pub fn wait_ready(s: &Settings, srv: &ServerCfg, timeout: Duration) -> Status {
     let until = Instant::now() + timeout;
     loop {
         let st = status(s, srv, Role::Server);
-        if st.ready == Some(true) || !st.running || Instant::now() >= until {
+        if st.ready == Some(true) || !st.running || st.waiting_input.is_some() || Instant::now() >= until {
             return st;
         }
         std::thread::sleep(Duration::from_secs(1));
@@ -607,6 +644,19 @@ pub fn wait_ready(s: &Settings, srv: &ServerCfg, timeout: Duration) -> Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_console_question() {
+        let first = "LOG  : General      f:0 st:11,711,619> ---\nLOG  : General      f:0 st:11,711,619> Mod id:    Build42ConsoleFixes\nLOG  : General      f:0 st:11,711,620> ZBS note:  x\nLOG  : General      f:0 st:11,711,620> Allow this Java mod to load? [y/n]: ";
+        assert_eq!(pending_prompt(first).as_deref(), Some("Allow this Java mod to load? [y/n]: (mod Build42ConsoleFixes)"));
+        // the answer to the first question leaves the next one on the same line
+        let second = format!("{first}LOG  : General      f:0 st:12,362,012> Save this decision to disk? [y/n]: ");
+        assert!(pending_prompt(&second).unwrap().starts_with("Save this decision to disk? [y/n]:"));
+        // answered: more output after the prompt
+        let done = format!("{second}LOG  : General      f:0 st:12,362,630> \nLOG  : General      f:0 st:12,362,630> ---\n");
+        assert_eq!(pending_prompt(&done), None);
+        assert_eq!(pending_prompt("LOG  : General      f:0 st:1> *** SERVER STARTED ****\n"), None);
+    }
 
     #[cfg(unix)]
     #[test]

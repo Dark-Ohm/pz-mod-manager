@@ -141,6 +141,34 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Attach the standard data directory without creating files there.
+    pub fn attach_steam_default(&mut self) -> Result<usize, String> {
+        let cache_dir = crate::platform::zomboid_user_dir();
+        let canonical = cache_dir.canonicalize().ok();
+        if let Some(index) = self.servers.iter().position(|server| {
+            server.cache_dir == cache_dir
+                || canonical.as_ref().is_some_and(|path| server.cache_dir.canonicalize().as_ref().ok() == Some(path))
+        }) {
+            self.servers[index].nosteam = false;
+            return Ok(index);
+        }
+        let mut candidate = ServerCfg {
+            id: "steam-default".into(),
+            label: "Steam Dedicated Server".into(),
+            cache_dir,
+            nosteam: false,
+            ..ServerCfg::default()
+        };
+        for suffix in 2.. {
+            if !self.servers.iter().any(|server| server.key() == candidate.id) {
+                break;
+            }
+            candidate.id = format!("steam-default-{suffix}");
+        }
+        self.servers.push(candidate);
+        Ok(self.servers.len() - 1)
+    }
+
     pub fn server(&self) -> &ServerCfg {
         &self.servers[self.active_server.min(self.servers.len() - 1)]
     }
@@ -319,4 +347,34 @@ pub fn check_dirs_unique(s: &Settings) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod steam_default_tests {
+    use super::*;
+
+    #[test]
+    fn steam_default_attaches_once_without_changing_other_servers() {
+        let mut settings = Settings::default();
+        settings.servers[0].id = "lab".into();
+        settings.servers[0].cache_dir = PathBuf::from("isolated-lab");
+        let default_dir = crate::platform::zomboid_user_dir();
+        let index = settings.attach_steam_default().unwrap();
+        assert_eq!(settings.servers[index].cache_dir, default_dir);
+        assert_eq!(settings.servers[index].name, "servertest");
+        assert!(!settings.servers[index].nosteam);
+        assert_eq!(settings.attach_steam_default(), Ok(index));
+        assert_eq!(settings.servers.len(), 2);
+        assert!(settings.servers[0].nosteam);
+    }
+
+    #[test]
+    fn steam_default_preserves_an_existing_server_name() {
+        let mut settings = Settings::default();
+        settings.servers[0].name = "myworld".into();
+        assert_eq!(settings.attach_steam_default(), Ok(0));
+        assert_eq!(settings.servers[0].name, "myworld");
+        assert!(!settings.servers[0].nosteam);
+        assert_eq!(settings.servers.len(), 1);
+    }
 }

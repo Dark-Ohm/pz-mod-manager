@@ -26,6 +26,7 @@ mod sandbox_mods;
 mod server;
 mod sort;
 mod steam;
+mod steam_subscriptions;
 mod tab_backup;
 mod tab_envs;
 mod tab_map;
@@ -93,6 +94,34 @@ fn dur_text(secs: u64) -> String {
     }
 }
 
+/// Русское название тега Мастерской; незнакомый тег показываем как в Steam.
+fn tag_label(tag: &str) -> String {
+    let ru = match tag.to_ascii_lowercase().as_str() {
+        "maps" | "map" => "Карты",
+        "vehicles" | "vehicle" => "Машины",
+        "weapons" | "weapon" => "Оружие",
+        "items" | "item" => "Предметы",
+        "clothing" | "clothes" => "Одежда",
+        "buildings" | "building" => "Постройки",
+        "traits" | "trait" => "Черты",
+        "gameplay" => "Геймплей",
+        "scenarios" => "Сценарии",
+        "animations" => "Анимации",
+        "sounds" | "sound" => "Звук",
+        "music" => "Музыка",
+        "textures" => "Текстуры",
+        "tilesheets" => "Тайлы",
+        "icons" => "Иконки",
+        "models" => "Модели",
+        "translations" => "Переводы",
+        "tools" | "tool" => "Инструменты",
+        "balance" => "Баланс",
+        "misc" => "Разное",
+        _ => return tag.to_string(),
+    };
+    t(ru)
+}
+
 /// Сколько прошло с бэкапа по его имени `ГГГГММДД-ЧЧММСС-метка`
 fn backup_age(name: &str) -> Option<u64> {
     let ts = chrono::NaiveDateTime::parse_from_str(name.get(..15)?, "%Y%m%d-%H%M%S").ok()?;
@@ -116,6 +145,25 @@ enum Tab {
     Settings,
 }
 
+/// Как разложен список модов на вкладке «Моды»
+#[derive(PartialEq, Eq, Clone, Copy, Debug, Default)]
+enum ModGroup {
+    #[default]
+    LoadOrder,
+    Category,
+    Dependency,
+}
+
+impl ModGroup {
+    fn label(self) -> String {
+        t(match self {
+            ModGroup::LoadOrder => "Порядок загрузки",
+            ModGroup::Category => "По категориям",
+            ModGroup::Dependency => "По группам зависимостей",
+        })
+    }
+}
+
 /// Что запустить из меню «▾»
 enum Launch {
     /// клиент через Steam (как кнопка «Играть»)
@@ -129,6 +177,7 @@ enum Launch {
 }
 
 enum Act {
+    SetOrder(Vec<String>),
     Toggle(String),
     Up(usize),
     Down(usize),
@@ -136,6 +185,9 @@ enum Act {
 
 /// Сообщения из фоновых потоков
 pub enum Bg {
+    SteamSubscriptions(Result<Vec<u64>, String>),
+    /// теги Мастерской для вида «по категориям»
+    Tags(Result<Vec<workshop_api::Remote>, String>),
     /// вывод команды
     Cmd(String),
     /// итог задачи (бэкап/восстановление)
@@ -209,6 +261,11 @@ pub struct App {
     pub bg_rx: Receiver<Bg>,
     pub busy: u32,
     pub undo_order: Option<Vec<String>>,
+    /// вид списка модов: порядок загрузки, категории Мастерской или группы зависимостей
+    mod_group: ModGroup,
+    /// workshop id → теги; кэш читается при старте, обновляется кнопкой
+    tags: HashMap<String, Vec<String>>,
+    tags_loading: bool,
     // песочница
     pub sb_fields: Vec<sandbox::Field>,
     pub sb_edits: HashMap<(String, String), String>,
@@ -277,6 +334,8 @@ pub struct App {
     pub pk_incoming: Option<tab_share::Incoming>,
     /// поля блока «Сеть»: ключ окружения, порт, UDP-порт
     pub net: (String, String, String),
+    /// порт и UDP-порт, которые сейчас записаны в ini (с ними сервер и запустится)
+    pub net_saved: (String, String),
     pub share_polled: Option<std::time::Instant>,
     pub share_writing: bool,
     pub share_skip: HashMap<String, u64>,
@@ -303,11 +362,28 @@ pub struct App {
     /// параметры запуска игры в Steam с -cachedir (см. runtime::steam_launch_conflict) и когда проверяли
     pub steam_conflict: Option<String>,
     pub steam_conflict_at: Option<std::time::Instant>,
+    client_workshop_stamp: [Option<std::time::SystemTime>; 2],
+    steam_subscriptions: Option<Result<Vec<u64>, String>>,
+    steam_subscriptions_loading: bool,
+    client_workshop_ids: std::collections::HashSet<String>,
+    missing_client_workshop: Vec<String>,
     pub sync_polled: Option<std::time::Instant>,
 }
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, library] = args.as_slice() {
+        if flag == "--steam-subscriptions-helper" {
+            match steam_subscriptions::helper(std::path::Path::new(library)) {
+                Ok(ids) => println!("PZMM_SUBSCRIPTIONS={}", serde_json::json!(ids)),
+                Err(error) => {
+                    eprintln!("{error:#}");
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
+    }
     // двойной щелчок по .pzpack: программа стартует в окне с путём к файлу
     let open_file = (args.len() == 1).then(|| std::path::PathBuf::from(&args[0])).filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case(share::EXT)));
     if open_file.is_none() && !args.is_empty() && args[0] != "gui" {
@@ -399,6 +475,9 @@ impl App {
             bg_rx,
             busy: 0,
             undo_order: None,
+            mod_group: ModGroup::LoadOrder,
+            tags: workshop_api::load_tags(),
+            tags_loading: false,
             sb_fields: vec![],
             sb_edits: HashMap::new(),
             sb_filter: String::new(),
@@ -456,6 +535,7 @@ impl App {
             pk_missing_ws: vec![],
             pk_incoming: None,
             net: Default::default(),
+            net_saved: Default::default(),
             share_polled: None,
             share_writing: false,
             share_skip: HashMap::new(),
@@ -476,6 +556,11 @@ impl App {
             journal_last: String::new(),
             steam_conflict: None,
             steam_conflict_at: None,
+            client_workshop_stamp: [None; 2],
+            steam_subscriptions: None,
+            steam_subscriptions_loading: false,
+            client_workshop_ids: Default::default(),
+            missing_client_workshop: Vec::new(),
             sync_polled: None,
         };
         a.tab = match std::env::var("PZMM_TAB").as_deref() {
@@ -508,6 +593,11 @@ impl App {
         let sc = mods::scan_env(s, s.server());
         self.cache = mods::scan(&steam::cache_content(), Source::Cache);
         self.scan_links = App::compute_scan_links(&sc.all, &self.cache);
+        self.client_workshop_stamp = mods::workshop_stamp(&s.client_workshop_dir);
+        self.client_workshop_ids = sc.all.iter()
+            .filter(|m| m.source == Source::ClientWorkshop)
+            .filter_map(|m| m.workshop_id.clone())
+            .collect();
         self.dups = sc.dups;
         self.installed = sc.installed;
         self.status = tf!("Найдено модов: {}", self.installed.len());
@@ -571,6 +661,25 @@ impl App {
     pub fn poll_bg(&mut self) {
         while let Ok(m) = self.bg_rx.try_recv() {
             match m {
+                Bg::SteamSubscriptions(result) => {
+                    self.steam_subscriptions_loading = false;
+                    self.steam_subscriptions = Some(result);
+                }
+                Bg::Tags(r) => {
+                    self.tags_loading = false;
+                    match r {
+                        Ok(list) => {
+                            for item in list {
+                                if !item.tags.is_empty() {
+                                    self.tags.insert(item.id, item.tags);
+                                }
+                            }
+                            workshop_api::store_tags(&self.tags);
+                            self.status = tf!("Категории загружены: модов с тегами — {}", self.tags.len());
+                        }
+                        Err(e) => self.status = tf!("Не удалось загрузить категории: {}", e),
+                    }
+                }
                 Bg::Cmd(t) => self.cmd_log.extend(t.lines().map(str::to_string)),
                 Bg::Job(t) => {
                     self.busy = self.busy.saturating_sub(1);
@@ -687,6 +796,11 @@ impl App {
             return;
         }
         self.rt_polled = Some(std::time::Instant::now());
+        if mods::workshop_stamp(&self.store.settings.client_workshop_dir) != self.client_workshop_stamp {
+            let status = self.status.clone();
+            self.rescan();
+            self.status = status;
+        }
         let s = &self.store.settings;
         self.env_status = s.servers.iter().map(|c| (runtime::status(s, c, runtime::Role::Server), runtime::status(s, c, runtime::Role::Client))).collect();
         let (st, cl) = self.env_status[s.active_server.min(s.servers.len() - 1)].clone();
@@ -699,7 +813,7 @@ impl App {
         // для счётчика проблем: сверка клиента с сервером и параметры запуска Steam, не на каждый кадр
         let due = |at: Option<std::time::Instant>, secs: u64| at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(secs));
         if due(self.sync_polled, 10) {
-            self.sync_rep = Some(sync::check(&self.store.settings, self.store.settings.server()));
+            self.refresh_local_sync();
             self.sync_polled = Some(std::time::Instant::now());
         }
         if due(self.steam_conflict_at, 30) {
@@ -708,11 +822,23 @@ impl App {
         }
     }
 
+    fn refresh_local_sync(&mut self) {
+        let settings = &self.store.settings;
+        let server = settings.server();
+        self.sync_rep = server.nosteam.then(|| sync::check(settings, server));
+    }
+
     fn refresh_ini(&mut self) {
         let ini = self.store.settings.server().ini();
         let (ids, backslash) = export::read_ini_mods(&ini);
         self.ini_state = (ini.exists(), ids, backslash);
         self.ini_port = ini::read_key(&ini, "DefaultPort").unwrap_or_default();
+        self.missing_client_workshop = if self.store.settings.server().nosteam {
+            Vec::new()
+        } else {
+            let items = ini::read_key(&ini, "WorkshopItems").unwrap_or_default();
+            mods::missing_workshop_items(&items, &self.client_workshop_ids)
+        };
     }
 
     fn bg_job(&mut self, f: impl FnOnce() -> String + Send + 'static) {
@@ -875,6 +1001,7 @@ impl App {
         let (srv, cli) = (self.srv_status.as_ref(), self.cli_status.as_ref());
         let a = match srv {
             Some(s) if s.running && s.ready == Some(true) => t("сервер готов"),
+            Some(s) if s.running && s.waiting_input.is_some() => t("сервер ждёт ответа в консоли"),
             Some(s) if s.running => t("сервер запускается…"),
             _ => t("сервер выключен"),
         };
@@ -1033,12 +1160,12 @@ impl App {
     /// Зависимости (`require=`) встают выше зависящих от них модов; прежний порядок можно вернуть кнопкой «Отменить»
     fn auto_order(&mut self) {
         let cur = self.store.profile().enabled.clone();
-        let (sorted, warns) = sort::smart_sort(&cur, &self.installed);
+        let (sorted, warns, moved) = sort::smart_sort(&cur, &self.installed);
         if sorted != cur {
             self.undo_order = Some(cur);
             self.store.profile_mut().enabled = sorted;
             self.save();
-            self.status = t("Порядок отсортирован по зависимостям").into();
+            self.status = tf!("Порядок по зависимостям: переставлено модов — {}", moved).into();
         } else {
             self.status = t("Порядок уже правильный").into();
         }
@@ -1047,9 +1174,93 @@ impl App {
         }
     }
 
+    /// Элемент Мастерской, к которому привязан мод: ручная привязка, папка Steam, найденная копия, `url=`
+    fn workshop_id_of(&self, m: &Mod) -> Option<String> {
+        let manual = self.tracking.servers.get(&self.track_key()).and_then(|st| st.links.get(&m.id).cloned());
+        manual
+            .or_else(|| m.workshop_id.clone())
+            .or_else(|| self.scan_links.get(&m.id).cloned())
+            .or_else(|| m.url.as_deref().and_then(tracking::id_from_url))
+    }
+
+    /// Категория мода — раздел Мастерской из его тегов; пока тегов нет — «Без категории»
+    fn category_of(&self, m: &Mod) -> String {
+        self.workshop_id_of(m)
+            .and_then(|ws| self.tags.get(&ws).cloned())
+            .and_then(|tags| workshop_api::category_tag(&tags))
+            .map(|tag| tag_label(&tag))
+            .unwrap_or_else(|| t("Без категории"))
+    }
+
+    /// Один запрос в Steam на все привязанные моды: теги (разделы Мастерской) сохраняются в кэш
+    fn start_tags(&mut self) {
+        if self.tags_loading {
+            return;
+        }
+        let ids: Vec<String> = self
+            .installed
+            .values()
+            .filter_map(|m| self.workshop_id_of(m))
+            .filter(|ws| !self.tags.contains_key(ws))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if ids.is_empty() {
+            self.status = t("Все привязанные моды уже с категориями").into();
+            return;
+        }
+        self.tags_loading = true;
+        self.status = tf!("Загружаю категории: {} модов…", ids.len()).into();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let r = workshop_api::fetch_details(&ids).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Bg::Tags(r));
+        });
+    }
+
+    fn steam_subscriptions_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(!self.steam_subscriptions_loading, egui::Button::new(t("Прочитать подписки Steam"))).clicked() {
+                self.steam_subscriptions_loading = true;
+                let tx = self.bg_tx.clone();
+                let game = self.store.settings.client_game_dir.clone();
+                std::thread::spawn(move || {
+                    let result = steam_subscriptions::read(&game).map_err(|error| format!("{error:#}"));
+                    let _ = tx.send(Bg::SteamSubscriptions(result));
+                });
+            }
+            if self.steam_subscriptions_loading {
+                ui.spinner();
+            }
+            match &self.steam_subscriptions {
+                Some(Ok(ids)) => {
+                    let installed = ids.iter().filter(|id| self.client_workshop_ids.contains(&id.to_string())).count();
+                    ui.label(tf!("Подписок Steam: {} · скачано: {}", ids.len(), installed));
+                }
+                Some(Err(error)) => {
+                    ui.colored_label(WARN, t("Не удалось прочитать подписки. Открой Steam и войди в аккаунт.")).on_hover_text(error);
+                }
+                None => {}
+            }
+        });
+        if let Some(Ok(ids)) = &self.steam_subscriptions {
+            let missing: Vec<_> = ids.iter().filter(|id| !self.client_workshop_ids.contains(&id.to_string())).collect();
+            if !missing.is_empty() {
+                egui::CollapsingHeader::new(tf!("Подписки без скачанных модов ({})", missing.len())).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(125.0).id_salt("steam-subscriptions").show(ui, |ui| {
+                        for id in missing {
+                            ui.hyperlink_to(id.to_string(), format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}"));
+                        }
+                    });
+                });
+            }
+        }
+    }
+
     fn tab_mods(&mut self, ui: &mut egui::Ui) {
         self.profile_bar(ui);
         self.ini_bar(ui);
+        self.steam_subscriptions_ui(ui);
         ui.add_space(2.0);
 
         let order = self.store.profile().enabled.clone();
@@ -1057,8 +1268,19 @@ impl App {
         let q = self.filter.to_lowercase();
         let matches = |m: &Mod| q.is_empty() || m.name.to_lowercase().contains(&q) || m.id.to_lowercase().contains(&q);
 
-        let mut disabled: Vec<&Mod> = self.installed.values().filter(|m| !order.contains(&m.id) && m.source == mods::Source::ServerLocal && matches(m)).collect();
-        disabled.sort_by_key(|m| m.name.to_lowercase());
+        // только id: список ниже меняет self, а заимствованные &Mod не дали бы этого
+        let mut disabled: Vec<String> = self.installed.values().filter(|m| !order.contains(&m.id) && m.source == mods::Source::ServerLocal && matches(m)).map(|m| m.id.clone()).collect();
+        disabled.sort_by_key(|id| self.installed.get(id).map(|m| m.name.to_lowercase()).unwrap_or_default());
+
+        let mut workshop_available: Vec<String> = Vec::new();
+        if !self.store.settings.server().nosteam {
+            workshop_available.extend(self.installed.values().filter(|m| {
+                !order.contains(&m.id)
+                    && matches!(m.source, Source::ClientWorkshop | Source::ServerWorkshop)
+                    && matches(m)
+            }).map(|m| m.id.clone()));
+            workshop_available.sort_by_key(|id| (self.installed.get(id).map(|m| m.name.to_lowercase()).unwrap_or_default(), id.clone()));
+        }
 
         let (errs, warns) = issues.values().flatten().fold((0, 0), |(e, w), i| match i.sev {
             Severity::Error => (e + 1, w),
@@ -1135,11 +1357,56 @@ impl App {
                     ui.colored_label(ACCENT, t("✔ конфликтов нет"));
                 }
             });
+            ui.horizontal_wrapped(|ui| {
+                let available = disabled.len() + workshop_available.len();
+                if ui.add_enabled(available > 0, egui::Button::new(t("Включить все показанные")))
+                    .on_hover_text(t("Добавляет найденные моды в конец текущего профиля"))
+                    .clicked()
+                {
+                    let mut updated = order.clone();
+                    updated.extend(disabled.iter().chain(&workshop_available).cloned());
+                    act = Some(Act::SetOrder(updated));
+                }
+                let has_visible_error = |id: &str| {
+                    matches_id(id, &q, &self.installed)
+                        && issues.get(id).is_some_and(|list| list.iter().any(|issue| issue.sev == Severity::Error))
+                };
+                let affected = order.iter().filter(|id| has_visible_error(id)).count();
+                if ui.add_enabled(affected > 0, egui::Button::new(tf!("Выключить показанные с ошибками ({})", affected)))
+                    .on_hover_text(t("Убирает из профиля показанные моды с красными ошибками"))
+                    .clicked()
+                {
+                    act = Some(Act::SetOrder(order.iter().filter(|id| !has_visible_error(id)).cloned().collect()));
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(t("Список:"));
+                let mut mode = self.mod_group;
+                egui::ComboBox::from_id_salt("mods-grouping").selected_text(mode.label()).show_ui(ui, |ui| {
+                    for m in [ModGroup::LoadOrder, ModGroup::Category, ModGroup::Dependency] {
+                        ui.selectable_value(&mut mode, m, m.label());
+                    }
+                });
+                self.mod_group = mode;
+                if mode == ModGroup::Category {
+                    // теги Мастерской нужны только этому виду списка: грузим по кнопке, а не сами
+                    if self.tags_loading {
+                        ui.spinner();
+                    } else if ui
+                        .button(t("Категории из Steam"))
+                        .on_hover_text(t("Один запрос: теги модов из Steam Workshop, как разделы Мастерской. Ответ сохраняется на диск."))
+                        .clicked()
+                    {
+                        self.start_tags();
+                    }
+                }
+            });
             ui.add_space(4.0);
             egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
                 let mut rects: Vec<(usize, egui::Rect)> = vec![];
-                let mut row =|ui: &mut egui::Ui, id: &str, idx: Option<usize>, total: usize| {
+                let mut row =|ui: &mut egui::Ui, id: &str, idx: Option<usize>, total: usize, draggable: bool| {
                     let m = self.installed.get(id);
+                    let sortable = idx.filter(|_| draggable);
                     let name = m.map(|m| m.name.as_str()).unwrap_or(id);
                     let enabled = idx.is_some();
                     let list = issues.get(id);
@@ -1158,7 +1425,7 @@ impl App {
                         .inner_margin(egui::Margin::symmetric(8, 4))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                if let Some(i) = idx {
+                                if let Some(i) = sortable {
                                     let h = ui.add(egui::Label::new(RichText::new("≡").size(18.0).weak()).sense(egui::Sense::drag()));
                                     if h.hovered() {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
@@ -1175,7 +1442,13 @@ impl App {
                                     ui.label(RichText::new(format!("{:>3}", i + 1)).monospace().weak());
                                 }
                                 let txt = RichText::new(name);
-                                let r = ui.add(egui::Label::new(if enabled { txt.strong() } else { txt.weak() }).sense(egui::Sense::click()));
+                                let txt = match (enabled, sev) {
+                                    (true, Some(Severity::Error)) => txt.strong().color(ERR),
+                                    (true, Some(Severity::Warn)) => txt.strong().color(WARN),
+                                    (true, None) => txt.strong().color(ACCENT),
+                                    (false, _) => txt.weak(),
+                                };
+                                let r = ui.add(egui::Label::new(txt).sense(egui::Sense::click()));
                                 if r.clicked() {
                                     select = Some(id.to_string());
                                 }
@@ -1194,7 +1467,7 @@ impl App {
                                     ui.colored_label(c, ic).on_hover_text(why);
                                 }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if let Some(i) = idx {
+                                    if let Some(i) = sortable {
                                         if ui.add_enabled(i + 1 < total, egui::Button::new("▼").small()).clicked() {
                                             act = Some(Act::Down(i));
                                         }
@@ -1208,22 +1481,79 @@ impl App {
                                 });
                             });
                         });
-                    if let Some(i) = idx {
+                    if let Some(i) = sortable {
                         rects.push((i, fr.response.rect));
                     }
                 };
 
-                for (i, id) in order.iter().enumerate() {
-                    if matches_id(id, &q, &self.installed) {
-                        row(ui, id, Some(i), order.len());
+                match self.mod_group {
+                    ModGroup::LoadOrder => {
+                        for (i, id) in order.iter().enumerate() {
+                            if matches_id(id, &q, &self.installed) {
+                                row(ui, id, Some(i), order.len(), true);
+                            }
+                        }
+                    }
+                    ModGroup::Category => {
+                        // категория берётся из тегов Мастерской; без тегов — в «Без категории»
+                        let mut categories: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
+                        for (i, id) in order.iter().enumerate() {
+                            if !matches_id(id, &q, &self.installed) {
+                                continue;
+                            }
+                            let category = self.installed.get(id).map(|m| self.category_of(m)).unwrap_or_else(|| t("Без категории"));
+                            categories.entry(category).or_default().push(i);
+                        }
+                        let none = t("Без категории");
+                        let mut ordered: Vec<(&String, &Vec<usize>)> = categories.iter().filter(|(c, _)| c.as_str() != none).collect();
+                        ordered.extend(categories.iter().filter(|(c, _)| c.as_str() == none));
+                        for (category, members) in ordered {
+                            egui::CollapsingHeader::new(RichText::new(format!("{category} ({})", members.len())).strong())
+                                .id_salt(("mods-category", category))
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    for &i in members {
+                                        row(ui, &order[i], Some(i), order.len(), false);
+                                    }
+                                });
+                        }
+                    }
+                    ModGroup::Dependency => {
+                        // связанные по require= моды рядом; одиночные — общей группой
+                        for group in sort::dependency_groups(&order, &self.installed) {
+                            let visible: Vec<usize> = group.members.iter().copied().filter(|&i| matches_id(&order[i], &q, &self.installed)).collect();
+                            if visible.is_empty() {
+                                continue;
+                            }
+                            let title = match &group.root {
+                                Some(root) => tf!("{} и зависимости", self.installed.get(root).map(|m| m.name.as_str()).unwrap_or(root)),
+                                None => t("Без зависимостей"),
+                            };
+                            egui::CollapsingHeader::new(RichText::new(format!("{title} ({})", visible.len())).strong())
+                                .id_salt(("mods-deps", &title))
+                                .default_open(visible.len() <= 12)
+                                .show(ui, |ui| {
+                                    for &i in &visible {
+                                        row(ui, &order[i], Some(i), order.len(), false);
+                                    }
+                                });
+                        }
                     }
                 }
 
                 if !disabled.is_empty() {
                     ui.add_space(8.0);
                     ui.label(RichText::new(t("Выключены")).weak());
-                    for m in &disabled {
-                        row(ui, &m.id, None, 0);
+                    for id in &disabled {
+                        row(ui, id, None, 0, false);
+                    }
+                }
+
+                if !workshop_available.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(tf!("Доступны из Steam Workshop ({})", workshop_available.len())).weak());
+                    for id in &workshop_available {
+                        row(ui, id, None, 0, false);
                     }
                 }
 
@@ -1277,6 +1607,9 @@ impl App {
         if let Some(a) = act {
             let en = &mut self.store.profile_mut().enabled;
             match a {
+                Act::SetOrder(updated) => {
+                    self.undo_order = Some(std::mem::replace(en, updated));
+                }
                 Act::Toggle(id) => {
                     if let Some(p) = en.iter().position(|x| *x == id) {
                         en.remove(p);
@@ -1658,7 +1991,7 @@ impl App {
         self.refresh_players();
         if self.dash_at.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(5)) {
             self.dash_backup = backup::list(self.store.settings.server()).first().map(|e| e.name.clone());
-            self.sync_rep = Some(sync::check(&self.store.settings, self.store.settings.server()));
+            self.refresh_local_sync();
             self.dash_at = Some(std::time::Instant::now());
         }
     }
@@ -1669,10 +2002,14 @@ impl App {
         let srv = self.store.settings.server().clone();
         let ini = srv.ini();
         let key = srv.key();
+        let exists = ini.exists();
         if self.net.0 != key {
             self.net = (key.clone(), ini::read_key(&ini, "DefaultPort").unwrap_or_default(), ini::read_key(&ini, "UDPPort").unwrap_or_default());
+            self.net_saved = (self.net.1.clone(), self.net.2.clone());
         }
-        let exists = ini.exists();
+        // сервер слушает порт из ini, а не из поля ввода: адрес для игроков берём оттуда
+        let saved_port = if self.net_saved.0.is_empty() { "16261".to_string() } else { self.net_saved.0.clone() };
+        let dirty = exists && (self.net.1.trim() != self.net_saved.0.trim() || self.net.2.trim() != self.net_saved.1.trim());
         // порты других окружений: два сервера с одним портом не запустятся вместе
         let mut clash: Vec<String> = vec![];
         for o in self.store.settings.servers.iter().filter(|o| o.key() != key) {
@@ -1688,7 +2025,7 @@ impl App {
         card(ui, |ui| {
             ui.label(RichText::new(t("Сеть")).strong());
             ui.add_space(2.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(t("Адрес для игроков"));
                 host_changed = ui.add(egui::TextEdit::singleline(&mut self.store.settings.server_mut().public_host).desired_width(220.0).hint_text(t("IP или домен, например 203.0.113.5"))).changed();
                 ui.label(t("порт"));
@@ -1697,7 +2034,7 @@ impl App {
                 ui.add_enabled(exists && !running, egui::TextEdit::singleline(&mut self.net.2).desired_width(60.0));
             });
             let host = self.store.settings.server().public_host.trim().to_string();
-            let port = if self.net.1.is_empty() { "16261".to_string() } else { self.net.1.clone() };
+            let port = saved_port.clone();
             ui.horizontal(|ui| {
                 if host.is_empty() {
                     ui.weak(t("Адрес не задан: друзьям нечего вводить. Свой внешний IP можно посмотреть на любом сайте «мой IP»; для домашней сети лучше домен (DDNS)."));
@@ -1710,12 +2047,23 @@ impl App {
                     }
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label(t("С этого компьютера:"));
+                ui.label(RichText::new(format!("127.0.0.1:{port}")).monospace());
+            });
+            if dirty {
+                let msg = if running {
+                    tf!("Сервер слушает порт {}. Новые порты {} / {} ещё не в ini: они запишутся при следующем запуске из менеджера.", saved_port, self.net.1, self.net.2)
+                } else {
+                    tf!("Порты {} / {} ещё не записаны в ini: сервер запустится на порту {}. Нажми «Записать порты в ini» или просто запусти сервер — менеджер запишет их перед запуском.", self.net.1, self.net.2, saved_port)
+                };
+                ui.colored_label(WARN, msg);
+            }
             if !exists {
                 ui.weak(t("Порты появятся после первого запуска сервера: тогда создаётся ini."));
             } else {
-                let valid = |v: &str| v.parse::<u16>().is_ok_and(|n| n >= 1024);
-                let bad = !(valid(&self.net.1) && valid(&self.net.2)) || self.net.1 == self.net.2;
-                ui.horizontal(|ui| {
+                let bad = !ini::ports_valid(&self.net.1, &self.net.2);
+                ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(!running && !bad, egui::Button::new(t("Записать порты в ini"))).on_hover_text(t("Вступит в силу после перезапуска сервера")).clicked() {
                         apply = true;
                     }
@@ -1744,6 +2092,7 @@ impl App {
                 Err(e) => tf!("Ошибка записи: {}", format!("{e:#}")),
             };
             self.ini_port = self.net.1.clone();
+            self.net.0.clear();
         }
         if reload {
             self.net.0.clear();
@@ -1759,6 +2108,8 @@ impl App {
         let running = self.server_running();
         let ready = st.as_ref().is_some_and(|s| s.ready == Some(true));
         let first_run = !srv.ini().exists();
+        // A failed first launch can leave an ini and database before admin is created.
+        let steam_default = !srv.nosteam && srv.cache_dir == platform::zomboid_user_dir();
         let mut act: Option<&str> = None;
 
         // ---- сервер ----
@@ -1806,12 +2157,23 @@ impl App {
                         if ui.add_enabled(can, b).clicked() {
                             act = Some("start");
                         }
-                        if first_run {
+                        if first_run || steam_default {
                             ui.add(egui::TextEdit::singleline(&mut self.srv_admin_pw).password(true).desired_width(150.0).hint_text(t("пароль админа")));
                         }
                     }
                 });
             });
+            if let Some(q) = st.as_ref().and_then(|s| s.waiting_input.clone()).filter(|_| running) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(WARN, tf!("Запуск ждёт ответа в консоли: {}", q));
+                    if ui.add_enabled(self.busy == 0, egui::Button::new(t("Да (y)"))).clicked() {
+                        act = Some("answer_y");
+                    }
+                    if ui.add_enabled(self.busy == 0, egui::Button::new(t("Нет (n)"))).clicked() {
+                        act = Some("answer_n");
+                    }
+                });
+            }
             if first_run && !running {
                 ui.colored_label(WARN, tf!("Сервер ещё ни разу не запускался: задай пароль админа, и первый запуск создаст {}", platform::short(&srv.ini())));
             }
@@ -1819,6 +2181,8 @@ impl App {
                 ui.colored_label(WARN, t("В папке игры нет скрипта запуска для этой системы — запуск отсюда недоступен (моды и ini всё равно можно редактировать)."));
             }
         });
+
+        self.net_card(ui, running);
 
         // ---- цифры ----
         ui.add_space(2.0);
@@ -1961,13 +2325,41 @@ impl App {
         match act {
             Some("start") => {
                 let pw = std::mem::take(&mut self.srv_admin_pw);
-                match runtime::start_server(&settings, &srv, Some(pw.as_str()).filter(|p| !p.trim().is_empty())) {
-                    Ok(started) => {
-                        self.children.push(started.child);
-                        self.status = tf!("Сервер запускается, лог: {}", started.log.display());
+                // порты, набранные в «Сети», но не записанные в ini, — иначе сервер поднимется на старом порту
+                let mut ports_note = String::new();
+                let mut write_err: Option<String> = None;
+                if self.net.0 == srv.key() && srv.ini().exists() {
+                    if let Some(kv) = ini::pending_ports((&self.net.1, &self.net.2), (&self.net_saved.0, &self.net_saved.1)) {
+                        match ini::set_existing(&srv.ini(), &kv) {
+                            Ok(_) => {
+                                ports_note = tf!("Порты записаны: {} / {}", kv[0].1, kv[1].1) + "; ";
+                                self.ini_port = kv[0].1.clone();
+                                self.net.0.clear();
+                            }
+                            Err(e) => write_err = Some(tf!("Ошибка записи: {}", format!("{e:#}"))),
+                        }
                     }
-                    Err(e) => self.status = tf!("Ошибка: {}", format!("{e:#}")),
                 }
+                if let Some(e) = write_err {
+                    self.status = e;
+                } else {
+                    match runtime::start_server(&settings, &srv, Some(pw.as_str()).filter(|p| !p.trim().is_empty())) {
+                        Ok(started) => {
+                            self.children.push(started.child);
+                            self.status = ports_note + &tf!("Сервер запускается, лог: {}", started.log.display());
+                        }
+                        Err(e) => self.status = tf!("Ошибка: {}", format!("{e:#}")),
+                    }
+                }
+                self.rt_polled = None;
+            }
+            Some(a @ ("answer_y" | "answer_n")) => {
+                let answer = if a == "answer_y" { "y" } else { "n" };
+                let (s2, c2) = (settings.clone(), srv.clone());
+                self.bg_job(move || match runtime::send_command(&s2, &c2, answer, std::time::Duration::from_millis(800)) {
+                    Ok(_) => tf!("Ответ отправлен: {}", answer),
+                    Err(e) => tf!("Ошибка: {}", format!("{e:#}")),
+                });
                 self.rt_polled = None;
             }
             Some("quit") => {
@@ -2037,8 +2429,6 @@ impl App {
             }
             _ => {}
         }
-
-        self.net_card(ui, running);
 
         // ---- параметры окружения ----
         ui.add_space(6.0);
@@ -2345,6 +2735,20 @@ mod tests {
         let mut out = ctx.run_ui(raw, |ui| a.launch_menu(ui, &mut launch));
         out.textures_delta.clear();
         assert!(launch.is_none(), "nothing is launched without a click");
+    }
+
+    #[test]
+    fn mods_tab_renders_every_list_view() {
+        let mut a = app(&["a", "b", "c"]);
+        a.installed.insert("a".into(), fake("a", &["c"]));
+        a.tags.insert("1".into(), vec!["Maps".into()]);
+        let ctx = egui::Context::default();
+        for mode in [ModGroup::LoadOrder, ModGroup::Category, ModGroup::Dependency] {
+            a.mod_group = mode;
+            frame(&ctx, &mut a, 0.0, vec![]);
+            frame(&ctx, &mut a, 0.1, vec![]);
+            assert_eq!(a.store.profile().enabled, ["a", "b", "c"], "просмотр не меняет порядок загрузки");
+        }
     }
 
     #[test]
